@@ -12,7 +12,11 @@ The issue text is still treated as untrusted data (it goes inside <bug_report>, 
 injection detector scans it).
 
 Auth: GITHUB_TOKEN (or REPOPILOT_GITHUB_TOKEN) from the environment / git-ignored .env.
-A fine-grained token restricted to the target repo with "Issues: read and write" is enough.
+A fine-grained token restricted to the target repo with "Issues: read and write" is enough; opening
+pull requests from the UI also needs "Pull requests: read and write".
+
+Pull requests: after a human-approved push of a `repopilot/fix-*` branch, the UI can open a pull request
+from that branch into main (again only on a human click). Merging stays a human action on GitHub.
 """
 from __future__ import annotations
 
@@ -67,6 +71,35 @@ class Issue:
             author_association=raw.get("author_association") or "NONE",
             labels=tuple(lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in raw.get("labels") or []),
             url=raw.get("html_url") or "",
+        )
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    title: str
+    body: str
+    state: str  # "open" | "closed"
+    merged: bool
+    draft: bool
+    head: str  # branch name
+    base: str
+    url: str
+    created: bool = False  # True when this call opened it, False when it already existed
+
+    @classmethod
+    def from_api(cls, raw: dict[str, Any], *, created: bool = False) -> "PullRequest":
+        return cls(
+            number=int(raw["number"]),
+            title=raw.get("title") or "",
+            body=raw.get("body") or "",
+            state=raw.get("state") or "",
+            merged=bool(raw.get("merged_at")),
+            draft=bool(raw.get("draft")),
+            head=(raw.get("head") or {}).get("ref", ""),
+            base=(raw.get("base") or {}).get("ref", ""),
+            url=raw.get("html_url") or "",
+            created=created,
         )
 
 
@@ -159,3 +192,24 @@ class GitHubIssues:
     def comment(self, number: int, body: str) -> str:
         raw = self._request("POST", f"/issues/{int(number)}/comments", json={"body": body})
         return raw.get("html_url", "")
+
+    # --- pull requests -----------------------------------------------------------------------
+    def find_pull_request(self, head: str, base: str = "main") -> Optional[PullRequest]:
+        """The pull request from branch `head` (same repository) into `base`, open or closed, if any."""
+        owner = self.repo.split("/")[0]
+        raw = self._request("GET", "/pulls", params={"head": f"{owner}:{head}", "base": base, "state": "all"})
+        return PullRequest.from_api(raw[0]) if raw else None
+
+    def get_pull_request(self, number: int) -> PullRequest:
+        return PullRequest.from_api(self._request("GET", f"/pulls/{int(number)}"))
+
+    def open_pull_request(self, head: str, title: str, body: str, base: str = "main") -> PullRequest:
+        """Open a pull request from `head` into `base`, or return the one that already exists."""
+        if head == base or not head.startswith("repopilot/"):
+            raise GitHubError(f"Refusing to open a pull request from '{head}': only repopilot/* fix branches.")
+        existing = self.find_pull_request(head, base)
+        if existing is not None:
+            return existing
+        raw = self._request("POST", "/pulls", json={"title": title, "body": body, "head": head, "base": base,
+                                                    "maintainer_can_modify": True})
+        return PullRequest.from_api(raw, created=True)

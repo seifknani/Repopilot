@@ -35,7 +35,7 @@ def fake_llm(monkeypatch):
     def llm_from_env(root=None):
         if choice["script"] is None:
             return None, None
-        return llm_provider.ScriptedLLM(build_script(choice["script"])), Pricing()
+        return llm_provider.ScriptedLLM(build_script(choice["script"], remote=choice.get("remote", False))), Pricing()
 
     monkeypatch.setattr(llm_provider, "llm_from_env", llm_from_env)
     monkeypatch.setattr(llm_provider, "load_dotenv", lambda path: None)  # keep the developer's .env out
@@ -203,3 +203,47 @@ def test_watch_mode_does_not_start_without_an_llm(app, fake_llm):
     watch(app)
     assert "no LLM provider configured" in captions(app)
     assert not app.subheader or "approve" not in app.subheader[-1].value
+
+
+def test_local_mode_explains_how_to_get_a_pull_request(app, workspace):
+    load_issue(app, 1)
+    click(app, "start")
+    click(app, "approve")
+    click(app, "approve")
+    assert any("Local sandbox mode" in i.value and "GitHub remote" in i.value for i in app.info)
+    assert not [b for b in app.button if b.key == "open_pr"]
+
+
+def test_pull_request_is_opened_and_shown_after_the_push(app, workspace, tmp_path, fake_llm, monkeypatch):
+    from sandbox.reset import reset_workspace, seed_remote
+    bare = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    seed_remote(str(bare))
+    reset_workspace(workspace, remote_url=str(bare))  # the sandbox now has an 'origin' like GitHub mode
+    fake_llm["remote"] = True
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    opened = []
+
+    def open_pull_request(self, head, title, body, base="main"):
+        opened.append((head, title, body, base))
+        return gh.PullRequest(number=12, title=title, body=body, state="open", merged=False, draft=False,
+                              head=head, base=base, url="https://github.com/o/r/pull/12", created=True)
+
+    monkeypatch.setattr(gh.GitHubIssues, "open_pull_request", open_pull_request)
+    load_issue(app, 1)
+    click(app, "start")
+    for kind in ("edit", "commit", "push"):
+        assert f"approve this {kind}" in app.subheader[-1].value
+        click(app, "approve")
+    branch = git(bare, "branch", "--list", "repopilot/fix-*").strip(" *")
+    assert branch.startswith("repopilot/fix-")
+    assert app.subheader[-1].value == "4. Pull request" and not opened  # nothing opened without a click
+
+    click(app, "open_pr")
+    (head, title, body, base), = opened
+    assert head == branch and base == "main"
+    assert title == "Fix inverted status filter in TaskRepository.list"
+    assert "## Summary (written by the agent)" in body and body.rstrip().endswith("Fixes #1")
+    shown = " ".join(m.value for m in app.markdown)
+    assert "Pull request #12: Fix inverted status filter" in shown and "https://github.com/o/r/pull/12" in shown
+    assert any("app/database.py" in c.value for c in app.code)  # files changed in the PR

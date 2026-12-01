@@ -50,6 +50,7 @@ state.setdefault("watcher", None)  # IssueWatcher while watch mode is on
 state.setdefault("auto_pending", None)  # issue found by the watcher, started on the next full rerun
 state.setdefault("auto_issue", None)  # number of the issue the current automatic run works on
 state.setdefault("watch_status", "")
+state.setdefault("pull_request", None)  # gh.PullRequest opened (or found) for the pushed fix branch
 
 
 # --- helpers ---------------------------------------------------------------------------
@@ -96,6 +97,7 @@ def action_reset() -> None:
         flash("error", f"Reset failed: {exc}")
         return
     state.agent = None
+    state.pull_request = None
     source = f"cloned from {info['remote']}" if info["remote"] else "copied from task_api/"
     flash("success", f"Sandbox reset ({source}). main @ {info['baseline_commit'][:10]}, on {info['work_branch']}.")
 
@@ -152,14 +154,80 @@ def action_start() -> None:
     metadata = {"issue": issue.number, "issue_url": issue.url} if issue else {"source": "custom"}
     agent = Agent(executor, llm, limits, pricing, run_metadata=metadata, ledger=ledger)
     state.agent = agent
+    state.pull_request = None
     agent.start(report, issue_number=issue.number if issue else None)
 
 
-def action_comment_issue(number: int, pushed: dict) -> None:
-    """Human-triggered: link the pushed fix branch on the GitHub issue."""
+def pull_request_body(agent: Agent, pushed: dict) -> str:
+    """PR description: the agent's summary plus how the change was made. 'Fixes #N' links the issue."""
+    m = agent.budget.snapshot()
+    issue_no = (agent.run_metadata or {}).get("issue")
+    summary = (agent.final_message or "").strip()[:4000] or "(no summary)"
+    lines = [
+        "## Summary (written by the agent)", "", summary, "",
+        "## How this change was made", "",
+        f"- Opened by RepoPilot from branch `{pushed['remote_branch']}`; every edit, the commit and the push "
+        "were approved by a human reviewer in the RepoPilot UI.",
+        "- The full test suite ran after the last edit; the commit gate refuses commits that break a test "
+        "that passed before.",
+        f"- Model `{m['model'] if m['model'] != 'scripted' else agent.llm.name}` · {m['steps']} steps · "
+        f"{m['tool_calls']} tool calls · {m['tokens']:,} tokens.",
+        "", "Merging is up to a maintainer: RepoPilot never pushes to `main`.",
+    ]
+    if issue_no:
+        lines += ["", f"Fixes #{int(issue_no)}"]
+    return "\n".join(lines)
+
+
+def action_open_pull_request(pushed: dict) -> None:
+    """Human-triggered: open a pull request from the pushed fix branch into main (or show the existing one)."""
     agent = state.agent
+    if agent is None:
+        return
+    title = git("log", "-1", "--format=%s", "HEAD") or f"RepoPilot fix ({pushed['remote_branch']})"
+    try:
+        client = gh.GitHubIssues(target_repo(), gh.token_from_env())
+        pr = client.open_pull_request(pushed["remote_branch"], title, pull_request_body(agent, pushed))
+    except gh.GitHubError as exc:
+        flash("error", f"Could not open the pull request: {exc}")
+        return
+    state.pull_request = pr
+    flash("success", f"{'Opened' if pr.created else 'Found existing'} pull request #{pr.number}: {pr.url}")
+
+
+def action_refresh_pull_request() -> None:
+    pr: gh.PullRequest | None = state.pull_request
+    if pr is None:
+        return
+    try:
+        state.pull_request = gh.GitHubIssues(target_repo(), gh.token_from_env()).get_pull_request(pr.number)
+    except gh.GitHubError as exc:
+        flash("error", f"Could not refresh the pull request: {exc}")
+
+
+def render_pull_request(pr: "gh.PullRequest") -> None:
+    status = "merged" if pr.merged else ("draft" if pr.draft and pr.state == "open" else pr.state)
+    with st.container(border=True):
+        st.markdown(f"#### Pull request #{pr.number}: {pr.title}")
+        st.markdown(f"**Status:** `{status}` · `{pr.base}` ← `{pr.head}` · [view on GitHub]({pr.url})")
+        files = git("diff", "--stat", "main", "HEAD")
+        if files and not files.startswith("(git error"):
+            st.code(files, language="text")
+        with st.expander("Description"):
+            st.markdown(pr.body)
+        with st.expander("Changes"):
+            st.code(git("diff", "main", "HEAD"), language="diff")
+        st.button("Refresh status", key="refresh_pr", on_click=action_refresh_pull_request)
+
+
+def action_comment_issue(number: int, pushed: dict) -> None:
+    """Human-triggered: link the pushed fix branch (or its pull request) on the GitHub issue."""
+    agent = state.agent
+    pr: gh.PullRequest | None = state.pull_request
+    link = (f"Pull request: #{pr.number} ({pr.url})" if pr and pr.head == pushed["remote_branch"]
+            else f"Open a pull request: {pushed['web_url']}")
     body = (f"RepoPilot pushed a proposed fix on branch `{pushed['remote_branch']}` (approved by a human "
-            f"reviewer). Open a pull request: {pushed['web_url']}\n\nAgent summary:\n\n> "
+            f"reviewer). {link}\n\nAgent summary:\n\n> "
             + (agent.final_message if agent else "").strip().replace("\n", "\n> "))
     try:
         url = gh.GitHubIssues(state.get("issues_repo") or os.environ.get(REMOTE_ENV, ""),
@@ -486,14 +554,31 @@ if agent and agent.status == RunStatus.AWAITING_APPROVAL and agent.pending:
 elif agent and agent.status in (RunStatus.DONE, RunStatus.STOPPED):
     box = st.success if agent.status == RunStatus.DONE else st.warning
     box(f"Run finished: **{agent.stop_reason.value}**. {agent.final_message}")
-    pushes = [r for r in tool_records("push") if r["ok"] and r["data"].get("web_url")]
+    pushes = [r for r in tool_records("push") if r["ok"] and r["data"].get("remote_branch")]
+    commits = [r for r in tool_records("commit") if r["ok"] and r["data"].get("changed")]
     if pushes:
-        st.markdown(f"Fix published as branch `{pushes[-1]['data']['remote_branch']}`: "
-                    f"[open a pull request on GitHub]({pushes[-1]['data']['web_url']})")
+        pushed = pushes[-1]["data"]
+        st.subheader("4. Pull request")
+        pr: gh.PullRequest | None = state.pull_request
+        if pr is not None and pr.head == pushed["remote_branch"]:
+            render_pull_request(pr)
+        else:
+            st.markdown(f"Fix published as branch `{pushed['remote_branch']}` (main is untouched).")
+            if gh.token_from_env():
+                st.button("Open pull request", type="primary", key="open_pr",
+                          on_click=action_open_pull_request, args=(pushed,))
+            else:
+                st.info("Set GITHUB_TOKEN in .env (fine-grained, target repo only, \"Pull requests: read and "
+                        "write\") to open the pull request from here."
+                        + (f" Or [open it on GitHub]({pushed['web_url']})." if pushed.get("web_url") else ""))
         issue_no = (agent.run_metadata or {}).get("issue")
         if issue_no and gh.token_from_env():
-            st.button(f"Comment on issue #{issue_no} with this branch", key="comment_issue",
-                      on_click=action_comment_issue, args=(issue_no, pushes[-1]["data"]))
+            st.button(f"Comment on issue #{issue_no} with this fix", key="comment_issue",
+                      on_click=action_comment_issue, args=(issue_no, pushed))
+    elif commits and not has_remote():
+        st.info("Local sandbox mode: the fix is a local commit only, so there is no pull request. To get one, "
+                "choose **GitHub remote** in the sidebar, click **Reset sandbox**, and run the issue again. "
+                "After you approve the push, an **Open pull request** button appears here.")
 
 # --- details ---------------------------------------------------------------------------
 tabs = st.tabs(["Timeline", "Files read", "Tests", "Git", "Repository", "Raw log"])

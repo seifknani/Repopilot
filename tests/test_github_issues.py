@@ -120,3 +120,71 @@ def test_seed_issues_do_not_leak_the_answer_key():
     text = json.dumps(load_issue_specs()).lower()
     for leak in ["database.py", "service.py", "models.py", "main.py", "!=", "exclude_unset", "strip(", "indent"]:
         assert leak not in text, leak
+
+
+# --- pull requests ---------------------------------------------------------------------------
+class FakePulls:
+    """Minimal in-memory GitHub pulls API."""
+
+    def __init__(self, pulls=()):
+        self.pulls = list(pulls)
+        self.requests: list[httpx.Request] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path, method = request.url.path, request.method
+        if path == "/repos/o/r/pulls" and method == "GET":
+            owner, _, head = request.url.params["head"].partition(":")
+            assert owner == "o" and request.url.params["state"] == "all"
+            return httpx.Response(200, json=[p for p in self.pulls if p["head"]["ref"] == head])
+        if path == "/repos/o/r/pulls" and method == "POST":
+            body = json.loads(request.content)
+            pr = {"number": 10 + len(self.pulls), "title": body["title"], "body": body["body"], "state": "open",
+                  "merged_at": None, "draft": False, "head": {"ref": body["head"]}, "base": {"ref": body["base"]},
+                  "html_url": f"https://github.com/o/r/pull/{10 + len(self.pulls)}"}
+            self.pulls.append(pr)
+            return httpx.Response(201, json=pr)
+        if path.startswith("/repos/o/r/pulls/"):
+            number = int(path.rsplit("/", 1)[1])
+            return httpx.Response(200, json=next(p for p in self.pulls if p["number"] == number))
+        return httpx.Response(500, json={"message": f"unexpected {method} {path}"})
+
+    def client(self, token="tok"):
+        return GitHubIssues("o/r", token, transport=httpx.MockTransport(self.handler))
+
+
+def test_open_pull_request_creates_it_once():
+    fake = FakePulls()
+    client = fake.client()
+    pr = client.open_pull_request("repopilot/fix-abc1234", "Fix status filter", "Fixes #1")
+    assert pr.created and pr.number == 10 and pr.state == "open" and pr.base == "main"
+    assert pr.head == "repopilot/fix-abc1234" and pr.url.endswith("/pull/10")
+    posted = json.loads([r for r in fake.requests if r.method == "POST"][0].content)
+    assert posted == {"title": "Fix status filter", "body": "Fixes #1", "head": "repopilot/fix-abc1234",
+                      "base": "main", "maintainer_can_modify": True}
+    again = client.open_pull_request("repopilot/fix-abc1234", "Fix status filter", "Fixes #1")
+    assert not again.created and again.number == 10  # a second click never opens a duplicate
+    assert sum(r.method == "POST" for r in fake.requests) == 1
+
+
+def test_get_pull_request_reports_merged():
+    fake = FakePulls()
+    client = fake.client()
+    pr = client.open_pull_request("repopilot/fix-abc1234", "t", "b")
+    fake.pulls[0].update(state="closed", merged_at="2026-12-01T10:00:00Z")
+    refreshed = client.get_pull_request(pr.number)
+    assert refreshed.state == "closed" and refreshed.merged
+
+
+@pytest.mark.parametrize("head", ["main", "feature/x", "fix-abc"])
+def test_pull_request_only_from_repopilot_branches(head):
+    fake = FakePulls()
+    with pytest.raises(GitHubError, match="only repopilot"):
+        fake.client().open_pull_request(head, "t", "b")
+    assert fake.requests == []
+
+
+def test_open_pull_request_needs_a_token():
+    fake = FakePulls()
+    with pytest.raises(GitHubError, match="GITHUB_TOKEN"):
+        fake.client(token=None).open_pull_request("repopilot/fix-abc1234", "t", "b")
