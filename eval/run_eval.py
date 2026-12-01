@@ -27,6 +27,7 @@ from typing import Any, Optional
 from agent.config import AgentConfig
 from agent.errors import ToolError
 from agent.executor import ToolExecutor
+from agent.history import HistoryPolicy
 from agent.llm import MODEL_PRICES, ScriptedLLM, estimate_tokens, llm_from_env
 from agent.loop import Agent, RunStatus
 from agent.spend import ledger_from_env
@@ -195,7 +196,7 @@ def check(scenario: Scenario, executor: ToolExecutor, agent: Agent, before: dict
 
 # --- one run -------------------------------------------------------------------------------------
 def run_one(scenario: Scenario, template: Path, work: Path, llm_mode: str, run_index: int,
-            log_dir: Path) -> dict:
+            log_dir: Path, trim_history: bool = True) -> dict:
     ws = work / f"{scenario.id}-{run_index}" / "ws"
     remote = None
     if scenario.remote:
@@ -221,7 +222,8 @@ def run_one(scenario: Scenario, template: Path, work: Path, llm_mode: str, run_i
     if llm_mode == "env":  # real money: per-run cap and the team-wide ledger
         limits = dataclasses.replace(limits, max_cost_usd=min(limits.max_cost_usd, MAX_COST_PER_RUN_ENV))
         ledger = ledger_from_env(ROOT)
-    agent = Agent(executor, llm, limits=limits, pricing=pricing, ledger=ledger)
+    agent = Agent(executor, llm, limits=limits, pricing=pricing, ledger=ledger,
+                  history=HistoryPolicy() if trim_history else None)
 
     started = time.perf_counter()
     error = None
@@ -372,6 +374,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--only", nargs="*", help="scenario ids")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--label", help="results file name (default: <llm>-<timestamp>)")
+    parser.add_argument("--no-trim", action="store_true",
+                        help="send the full history to the model (ablation of agent/history.py)")
     args = parser.parse_args(argv)
 
     if args.llm == "env":
@@ -398,7 +402,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         reset_workspace(template)
         for s in scenarios:
             for i in range(args.repeat):
-                row = run_one(s, template, work, args.llm, i, log_dir)
+                row = run_one(s, template, work, args.llm, i, log_dir, trim_history=not args.no_trim)
                 rows.append(row)
                 print(f"{'PASS' if row['success'] else 'FAIL'} {s.id:<6} {row['wall_s']:6.1f}s "
                       f"stop={row['stop_reason']:<18} {row['detail']}", flush=True)

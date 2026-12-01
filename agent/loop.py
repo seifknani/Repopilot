@@ -5,7 +5,8 @@ r"""The RepoPilot agent loop, built as a LangGraph state machine.
                |                      \--(no proposal)-----------------------------------------> plan
                \--(final answer / stop rule)--> finish -> END        (tools can also -> finish)
 
-* plan          PLAN: ask the LLM (stop rule checked first). No tool call = done.
+* plan          PLAN: ask the LLM (stop rule checked first). No tool call = done. The model sees a
+                trimmed copy of the history (agent/history.py); the state keeps the full history.
 * tools         TOOL CALL + OBSERVE: run the requested tools through the executor.
 * human_review  the human checkpoint. It calls LangGraph's `interrupt()`, so the graph pauses
                 (state kept by the checkpointer) until `Agent.decide()` resumes it.
@@ -35,6 +36,7 @@ from langgraph.types import Command, interrupt
 
 from agent import tracing
 from agent.executor import ToolExecutor
+from agent.history import HistoryPolicy, trim_history
 from agent.injection import scan
 from agent.llm import LLMClient, LLMResponse
 from agent.prompts import SYSTEM_PROMPT, bug_report_message
@@ -120,11 +122,13 @@ class Agent:
         baseline_tests: bool = True,
         run_metadata: Optional[dict[str, Any]] = None,
         ledger: Optional[SpendLedger] = None,
+        history: Optional[HistoryPolicy] = HistoryPolicy(),
     ) -> None:
         self.executor = executor
         self.llm = llm
         self.limits = limits
         self.pricing = pricing
+        self.history = history  # trims old tool outputs in the model's view (agent/history.py); None = full history
         self.ledger = ledger  # team-wide spending cap across runs (agent/spend.py); None = not tracked
         self.budget = Budget(limits, pricing, clock)
         self.log = executor.logger
@@ -251,7 +255,8 @@ class Agent:
         if self.ledger is not None and self.ledger.exhausted():
             return _stop(StopReason.MAX_COST, f"Stopped: the team LLM budget is used up ({self.ledger.summary()}).")
         step = self.budget.begin_step()
-        response = self._ask_llm(state["messages"], step)
+        view, trim = trim_history(state["messages"], self.history)  # the state itself keeps everything
+        response = self._ask_llm(view, step)
         if response is None:
             return _stop(StopReason.LLM_ERROR, self._llm_error_message())
         call_cost = self.pricing.cost(response.input_tokens, response.output_tokens, response.cached_input_tokens)
@@ -270,7 +275,8 @@ class Agent:
                            input_tokens=response.input_tokens, output_tokens=response.output_tokens,
                            cached_input_tokens=response.cached_input_tokens,
                            reasoning_tokens=response.reasoning_tokens, cost_usd=round(call_cost, 6),
-                           usage_estimated=response.usage_estimated)
+                           usage_estimated=response.usage_estimated,
+                           history_trimmed=trim.messages_trimmed, history_chars_saved=trim.chars_saved)
         if reason:
             return {"messages": messages, **_stop(reason)}
         if not response.tool_calls:

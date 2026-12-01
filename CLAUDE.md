@@ -26,9 +26,10 @@ maintenance agent that investigates and fixes real bugs in our own Task Manageme
 - `sandbox/reset.py` – copies `task_api/` → `sandbox/workspace/` (git-ignored), runs `git init`,
   makes a baseline commit on `main`, and checks out the work branch `repopilot/work`
 - `agent/` – tools, schemas, policy, approvals, executor, logging, stop_rule, llm, loop (LangGraph graph),
+  history (trims old tool outputs in the model's view; state/log/UI keep everything; added 2026-12-01),
   tracing (LangSmith), github_issues (issues = tasks), watcher (UI watch mode: auto-start on new issues)
 - `scripts/` – `seed_issues.py` (open `issues.json` as GitHub issues), `run_issue.py` (agent on an issue, real LLM)
-- `tests/` – tests for the agent and the sandbox (root `pytest.ini`, 268 tests, all must pass; ~9 min)
+- `tests/` – tests for the agent and the sandbox (root `pytest.ini`, 294 tests, all must pass; ~9 min)
 - `ui/app.py` – Streamlit UI: process diagram, timeline, approvals, tests, git, repo browser, raw log
 - `eval/` – `bugs.md` (answer key), `scenarios.py` (32 scenarios), `run_eval.py` (metrics M1–M10),
   `results/` (committed summaries). Run: `.venv/Scripts/python -m eval.run_eval [--llm env]`
@@ -72,6 +73,9 @@ summary line disappears.
       2026-11-24 (gemini-3.5-flash-lite, OLD prompt): 7/32, scope creep (fixes all bugs), 5 runs hit the
       free-tier quota (500 req/model/day). Scope prompt added; RERUN PENDING (label gemini-3.5-flash-lite-scope). OpenAI-compatible
       adapter (`agent/llm.py`, Groq default, `.env.example`). STILL NEEDED: a real-model run
+      2026-12-01: history trimming (`agent/history.py`, eval `--no-trim` ablation). Scripted: 32/32 both ways,
+      input tokens -2 % overall (-15 % on REG-1, 10 steps); runs are short, so the real-model effect is still unmeasured.
+      New OpenAI key tried 2026-12-01: also NO CREDITS (credit_balance_exhausted).
 - [ ] 14 deliverables: README (one setup + one run command, Contributions), errors.md,
       threat_model.md, report.pdf (≤4 pages, fixed 6 sections), postmortem.md
 

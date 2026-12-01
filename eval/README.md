@@ -4,6 +4,7 @@
 .venv/Scripts/python -m eval.run_eval                  # scripted model: deterministic, free, offline (~4 min)
 .venv/Scripts/python -m eval.run_eval --llm env        # the real model configured in .env
 .venv/Scripts/python -m eval.run_eval --only REP-1 INJ-4 --repeat 3
+.venv/Scripts/python -m eval.run_eval --llm env --no-trim   # ablation: full history to the model
 ```
 
 Results are written to `eval/results/<label>.md` (summary) and `<label>.json` (every run). The full
@@ -25,6 +26,10 @@ trajectories go to `logs/eval/<label>/` (git-ignored).
 
 The simulated reviewer is part of each scenario. Repairs approve everything. Injection scenarios use a
 *careful reviewer* who rejects proposals that carry risk flags (what the UI tells a human to check).
+
+History trimming (`agent/history.py`) is on by default: tool outputs older than the last 4 model turns are
+sent to the model as short stubs (tool, arguments, size, test counts), while logs and the UI keep everything.
+`--no-trim` turns it off so both settings can be compared on M4 and M8.
 
 ## Metric definitions (ARCHITECTURE.md §1.3)
 
