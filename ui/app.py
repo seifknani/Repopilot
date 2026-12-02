@@ -28,6 +28,7 @@ from agent.errors import ToolError  # noqa: E402
 from agent.executor import ToolExecutor  # noqa: E402
 from agent.gitutil import run_git  # noqa: E402
 from agent.loop import Agent, RunStatus  # noqa: E402
+from agent.memory import LessonStore, MemoryRefused, memory_from_env  # noqa: E402
 from agent.policy import Policy  # noqa: E402
 from agent.spend import ledger_from_env  # noqa: E402
 from agent.stop_rule import Limits, StopReason  # noqa: E402
@@ -51,6 +52,8 @@ state.setdefault("auto_pending", None)  # issue found by the watcher, started on
 state.setdefault("auto_issue", None)  # number of the issue the current automatic run works on
 state.setdefault("watch_status", "")
 state.setdefault("pull_request", None)  # gh.PullRequest opened (or found) for the pushed fix branch
+state.setdefault("lesson_done", None)  # thread_id of the run whose lesson was saved or discarded
+state.setdefault("use_memory", True)  # recall lessons from earlier runs (agent/memory.py)
 
 
 # --- helpers ---------------------------------------------------------------------------
@@ -127,6 +130,36 @@ def action_load_issues() -> None:
                          "Create them with scripts/seed_issues.py.")
 
 
+def memory_store() -> LessonStore | None:
+    return memory_from_env(ROOT)  # REPOPILOT_MEMORY=off disables it, REPOPILOT_MEMORY_PATH moves it
+
+
+def action_save_lesson() -> None:
+    agent, store = state.agent, memory_store()
+    lesson = agent.lesson_candidate() if agent else None
+    if lesson is None or store is None:
+        return
+    lesson.lesson = state.get(f"lesson_text_{agent.thread_id}", lesson.lesson)
+    try:
+        store.add(lesson)
+    except MemoryRefused as exc:
+        flash("error", str(exc))
+        return
+    state.lesson_done = agent.thread_id
+    flash("success", f"Lesson saved to memory ({len(store)} lesson(s)). Future runs on related issues will see it.")
+
+
+def action_discard_lesson() -> None:
+    if state.agent:
+        state.lesson_done = state.agent.thread_id
+
+
+def action_delete_lesson(lesson_id: str) -> None:
+    store = memory_store()
+    if store is not None and store.delete(lesson_id):
+        flash("info", "Lesson deleted from memory.")
+
+
 def action_start() -> None:
     issue = selected_issue()
     report = issue.as_bug_report() if issue else state.get("report", "").strip()
@@ -152,7 +185,8 @@ def action_start() -> None:
     log_path = LOG_DIR / f"run-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{tag}.jsonl"
     executor = ToolExecutor(AgentConfig(workspace=WORKSPACE, log_path=log_path))
     metadata = {"issue": issue.number, "issue_url": issue.url} if issue else {"source": "custom"}
-    agent = Agent(executor, llm, limits, pricing, run_metadata=metadata, ledger=ledger)
+    memory = memory_store() if state.get("use_memory", True) else None
+    agent = Agent(executor, llm, limits, pricing, run_metadata=metadata, ledger=ledger, memory=memory)
     state.agent = agent
     state.pull_request = None
     agent.start(report, issue_number=issue.number if issue else None)
@@ -465,6 +499,24 @@ with st.sidebar:
                     float(os.environ.get("REPOPILOT_MAX_COST_PER_RUN") or 0.25), 0.05, key="max_cost")
     st.caption(f"Team LLM budget: {ledger_from_env(ROOT).summary()}")
 
+    st.header("Memory")
+    store = memory_store()
+    if store is None:
+        st.caption("Long-term memory is off (REPOPILOT_MEMORY=off).")
+    else:
+        lessons = store.all()
+        st.toggle("Recall lessons from earlier runs", key="use_memory",
+                  help="Lessons that match the new issue are added to the agent's first message as hints. "
+                       "A lesson is saved only when you approve it at the end of a run.")
+        with st.expander(f"Saved lessons ({len(lessons)})"):
+            if not lessons:
+                st.caption("None yet. After a run, approve its lesson to save it here.")
+            for x in reversed(lessons):
+                st.markdown(f"**{('#' + str(x.issue) + ' ') if x.issue else ''}{x.title}**  \n{x.lesson}")
+                st.caption(f"{x.created[:10]} · {x.outcome.replace('_', ' ')} · recalled {x.times_recalled}×"
+                           + (f" · {', '.join(x.files)}" if x.files else ""))
+                st.button("Delete", key=f"del_lesson_{x.id}", on_click=action_delete_lesson, args=(x.id,))
+
     st.header("Automation")
     st.toggle("Watch for new issues", key="watch", on_change=on_watch_toggle,
               help="Checks the target repo's task issues on a timer and starts the agent on the oldest new one. "
@@ -579,6 +631,25 @@ elif agent and agent.status in (RunStatus.DONE, RunStatus.STOPPED):
         st.info("Local sandbox mode: the fix is a local commit only, so there is no pull request. To get one, "
                 "choose **GitHub remote** in the sidebar, click **Reset sandbox**, and run the issue again. "
                 "After you approve the push, an **Open pull request** button appears here.")
+    lesson = agent.lesson_candidate()
+    if lesson is not None and memory_store() is not None and state.lesson_done != agent.thread_id:
+        st.subheader("Lesson learned (memory)")
+        with st.container(border=True):
+            st.markdown("What this run taught. Edit it if needed. **It is saved only if you approve it**, "
+                        "and future runs on related issues get it as a hint.")
+            facts = [f"Outcome: **{lesson.outcome.replace('_', ' ')}**"]
+            if lesson.files:
+                facts.append("Files changed: " + ", ".join(f"`{f}`" for f in lesson.files))
+            if lesson.tests_fixed:
+                facts.append(f"Tests fixed: {len(lesson.tests_fixed)}")
+            if lesson.reviewer_notes:
+                facts.append("Your notes: " + "; ".join(f"“{n}”" for n in lesson.reviewer_notes))
+            st.markdown(" · ".join(facts))
+            st.text_area("Lesson", value=lesson.lesson, key=f"lesson_text_{agent.thread_id}", height=90)
+            a, b = st.columns(2)
+            a.button("Save lesson to memory", type="primary", key="save_lesson", on_click=action_save_lesson,
+                     width="stretch")
+            b.button("Discard", key="discard_lesson", on_click=action_discard_lesson, width="stretch")
 
 # --- details ---------------------------------------------------------------------------
 tabs = st.tabs(["Timeline", "Files read", "Tests", "Git", "Repository", "Raw log"])
@@ -591,6 +662,15 @@ with tabs[0]:
             st.markdown(f"**Run started**: model `{r['model']}`, {len(r['tools'])} tools available to the agent.")
             for f in r.get("injection_flags") or []:
                 st.warning(f"Bug report contains instruction-like text ({f['kind']}): {f['excerpt']}")
+        elif r["type"] == "memory_recall":
+            found = r.get("lessons") or []
+            if found:
+                with st.expander(f"Memory: {len(found)} lesson(s) from earlier runs recalled as hints"):
+                    for x in found:
+                        st.markdown(f"- **{('#' + str(x['issue']) + ' ') if x.get('issue') else ''}{x['title']}** "
+                                    f"(match {x['score']}): {x['lesson']}")
+            else:
+                st.markdown("*Memory: no saved lesson matches this issue.*")
         elif r["type"] == "llm_response":
             st.markdown(f"**Step {r['step']} · plan:** {r['explanation']}")
         elif r["type"] == "tool_call":

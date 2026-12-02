@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from agent.memory import LessonStore
+
 pytest.importorskip("streamlit")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
@@ -49,6 +51,8 @@ def app(workspace, tmp_path, monkeypatch, fake_llm):
     monkeypatch.setenv("REPOPILOT_LOG_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("REPOPILOT_TARGET_REMOTE", "https://github.com/o/r")
     monkeypatch.setenv("REPOPILOT_SPEND_LEDGER", str(tmp_path / "spend.jsonl"))  # never the real ledger
+    monkeypatch.setenv("REPOPILOT_MEMORY_PATH", str(tmp_path / "lessons.jsonl"))  # never the real memory
+    monkeypatch.delenv("REPOPILOT_MEMORY", raising=False)
     at = AppTest.from_file(APP, default_timeout=120)
     at.run()
     assert not at.exception
@@ -237,7 +241,8 @@ def test_pull_request_is_opened_and_shown_after_the_push(app, workspace, tmp_pat
         click(app, "approve")
     branch = git(bare, "branch", "--list", "repopilot/fix-*").strip(" *")
     assert branch.startswith("repopilot/fix-")
-    assert app.subheader[-1].value == "4. Pull request" and not opened  # nothing opened without a click
+    headers = [h.value for h in app.subheader]  # the lesson panel (memory) follows the PR panel
+    assert "4. Pull request" in headers and headers[-1] == "Lesson learned (memory)" and not opened
 
     click(app, "open_pr")
     (head, title, body, base), = opened
@@ -247,3 +252,37 @@ def test_pull_request_is_opened_and_shown_after_the_push(app, workspace, tmp_pat
     shown = " ".join(m.value for m in app.markdown)
     assert "Pull request #12: Fix inverted status filter" in shown and "https://github.com/o/r/pull/12" in shown
     assert any("app/database.py" in c.value for c in app.code)  # files changed in the PR
+
+
+def test_lesson_is_saved_after_approval_and_recalled_in_the_next_run(app, workspace, tmp_path):
+    load_issue(app, 1)
+    click(app, "start")
+    click(app, "approve")
+    click(app, "approve")
+    assert "Lesson learned (memory)" in [h.value for h in app.subheader]
+    store = LessonStore(tmp_path / "lessons.jsonl")
+    assert len(store) == 0  # nothing is saved before the human approves
+    lesson_box = [t for t in app.text_area if t.label == "Lesson"][0]
+    lesson_box.input("Filters are SQL conditions in TaskRepository.list (app/database.py).").run()
+    click(app, "save_lesson")
+    saved = store.all()
+    assert len(saved) == 1 and saved[0].files == ["app/database.py"] and saved[0].approved_by_human
+    assert saved[0].lesson == "Filters are SQL conditions in TaskRepository.list (app/database.py)."
+    assert "Lesson learned (memory)" not in [h.value for h in app.subheader]
+
+    click(app, "reset")
+    load_issue(app, 1)
+    click(app, "start")
+    timeline = " ".join(e.label for e in app.expander)
+    assert "1 lesson(s) from earlier runs recalled" in timeline
+    assert LessonStore(tmp_path / "lessons.jsonl").all()[0].times_recalled == 1
+
+
+def test_discarded_lesson_is_not_saved(app, workspace, tmp_path):
+    load_issue(app, 1)
+    click(app, "start")
+    click(app, "approve")
+    click(app, "approve")
+    click(app, "discard_lesson")
+    assert len(LessonStore(tmp_path / "lessons.jsonl")) == 0
+    assert "Lesson learned (memory)" not in [h.value for h in app.subheader]

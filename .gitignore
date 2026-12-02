@@ -9,3 +9,6 @@ logs/
 
 # reference material kept locally, not published
 docs/report (1).pdf
+
+# long-term agent memory (lessons learned; local to each machine)
+memory/

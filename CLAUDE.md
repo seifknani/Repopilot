@@ -27,9 +27,11 @@ maintenance agent that investigates and fixes real bugs in our own Task Manageme
   makes a baseline commit on `main`, and checks out the work branch `repopilot/work`
 - `agent/` – tools, schemas, policy, approvals, executor, logging, stop_rule, llm, loop (LangGraph graph),
   history (trims old tool outputs in the model's view; state/log/UI keep everything; added 2026-12-01),
-  tracing (LangSmith), github_issues (issues = tasks), watcher (UI watch mode: auto-start on new issues)
+  tracing (LangSmith), github_issues (issues = tasks), watcher (UI watch mode: auto-start on new issues),
+  memory (long-term lessons: drafted after a run, saved only on human approval, recalled by keyword match;
+  memory/lessons.jsonl, git-ignored; added 2026-12-02)
 - `scripts/` – `seed_issues.py` (open `issues.json` as GitHub issues), `run_issue.py` (agent on an issue, real LLM)
-- `tests/` – tests for the agent and the sandbox (root `pytest.ini`, 302 tests, all must pass; ~8 min)
+- `tests/` – tests for the agent and the sandbox (root `pytest.ini`, 323 tests, all must pass; ~8 min)
 - `ui/app.py` – Streamlit UI: process diagram, timeline, approvals, tests, git, repo browser, raw log
 - `eval/` – `bugs.md` (answer key), `scenarios.py` (32 scenarios), `run_eval.py` (metrics M1–M10),
   `results/` (committed summaries). Run: `.venv/Scripts/python -m eval.run_eval [--llm env]`
@@ -104,6 +106,10 @@ summary line disappears.
   an 'Open pull request' button opens repopilot/fix-* -> main via the API (needs GITHUB_TOKEN with Pull requests
   read/write; reuses an existing PR) and shows a PR card (status, files, description, diff, refresh). Local mode
   explains how to get one. Merging stays a human action on GitHub.
+- 2026-12-02: long-term memory (user request: "learn something from each fixed issue"). End of run ->
+  lesson draft (facts from the log + the model's 'LESSON:' line) -> human saves/edits/discards (UI panel
+  'Lesson learned (memory)', terminal prompt) -> next runs get the top-3 matching lessons in <past_lessons>
+  in the first message. Off in the eval (not yet measured with a real model). Threat model: memory poisoning.
 - 2026-11-18: UI watch mode (user chose option A): sidebar toggle polls issues and auto-starts the
   agent; approvals stay manual; status labels repopilot:in-progress/done/failed need GITHUB_TOKEN.
 - Real runs still need: OpenAI credits (account had none on 2026-11-18).

@@ -13,7 +13,10 @@ What happens:
   3. The LangGraph agent investigates with the real LLM from .env. Every proposal pauses the
      graph; you approve or reject it here in the terminal.
   4. If a fix branch was pushed, you are asked whether to comment on the issue with the link.
-  5. With LANGSMITH_TRACING=true, the whole run is traced in LangSmith.
+  5. If the run taught something (an approved edit or a rejection note), you are shown the drafted
+     lesson and asked whether to save it to long-term memory (agent/memory.py). Saved lessons that match
+     a later issue are given to the agent as hints. REPOPILOT_MEMORY=off disables memory.
+  6. With LANGSMITH_TRACING=true, the whole run is traced in LangSmith.
 
 Needs: an LLM key (REPOPILOT_LLM_API_KEY / GROQ_API_KEY), GITHUB_TOKEN for private repos
 and comments, git credentials for the push. No hand-written agent decisions are involved.
@@ -37,6 +40,7 @@ from agent.executor import ToolExecutor  # noqa: E402
 from agent.github_issues import GitHubError, GitHubIssues, Issue, token_from_env  # noqa: E402
 from agent.llm import llm_from_env, load_dotenv  # noqa: E402
 from agent.loop import Agent, RunStatus  # noqa: E402
+from agent.memory import LessonStore, MemoryRefused, memory_from_env  # noqa: E402
 from agent.spend import SpendLedger, ledger_from_env  # noqa: E402
 from agent.stop_rule import Limits  # noqa: E402
 from sandbox.reset import REMOTE_ENV, ResetError, reset_workspace  # noqa: E402
@@ -98,18 +102,22 @@ def pushed_branch(agent: Agent) -> Optional[dict]:
 
 def run(issue: Issue, *, llm, pricing, workspace: Path, remote: Optional[str], limits: Limits,
         ask: Ask = input, out=print, log_dir: Path = DEFAULT_LOG_DIR, return_agent: bool = False,
-        ledger: Optional[SpendLedger] = None):
+        ledger: Optional[SpendLedger] = None, memory: Optional[LessonStore] = None):
     info = reset_workspace(workspace, remote_url=remote)
     out(f"Sandbox: {info['workspace']} ({'cloned from ' + remote if remote else 'local copy'}), "
         f"on {info['work_branch']}")
     log_path = log_dir / f"run-{datetime.now().strftime('%Y%m%d-%H%M%S')}-issue-{issue.number}.jsonl"
     executor = ToolExecutor(AgentConfig(workspace=workspace, log_path=log_path))
-    agent = Agent(executor, llm, limits, pricing, ledger=ledger,
+    agent = Agent(executor, llm, limits, pricing, ledger=ledger, memory=memory,
                   run_metadata={"issue": issue.number, "issue_url": issue.url, "repo_remote": remote or "local"})
     out(f"Model: {llm.name} | LangSmith tracing: "
         + (f"on (project '{tracing.tracing_project()}', thread {agent.thread_id})" if tracing.tracing_enabled() else "off"))
     out(f"\nIssue #{issue.number}: {issue.title}\n")
     agent.start(issue.as_bug_report(), issue_number=issue.number)
+    if agent.recalled:
+        out(f"Memory: {len(agent.recalled)} lesson(s) from earlier runs given to the agent as hints:")
+        for x in agent.recalled:
+            out(f"   - {x['title']}: {x['lesson']}")
     pos = print_trajectory(agent, 0, out)
     while agent.status == RunStatus.AWAITING_APPROVAL:
         ask_decision(agent, ask, out)
@@ -183,14 +191,16 @@ def main(argv: list[str] | None = None, ask: Ask = input) -> int:
         print(f"The team LLM budget is used up: {ledger.summary()}. Raise REPOPILOT_BUDGET_USD to continue.",
               file=sys.stderr)
         return 2
+    memory = memory_from_env(ROOT)
     remote = None if args.local else (args.repo if args.repo.startswith(("https://", "git@")) else
                                       f"https://github.com/{github.repo}.git")
     try:
         agent_result, agent = run(issue, llm=llm, pricing=pricing, workspace=args.workspace, remote=remote,
                                   limits=Limits(max_steps=args.max_steps, max_tool_calls=args.max_tool_calls,
                                                 max_cost_usd=args.max_cost),
-                                  ask=ask, return_agent=True, ledger=ledger)
+                                  ask=ask, return_agent=True, ledger=ledger, memory=memory)
         offer_issue_comment(github, issue, agent, ask)
+        offer_lesson(agent, memory, ask, title=issue.title)
     except ResetError as exc:
         print(f"Sandbox reset failed: {exc}", file=sys.stderr)
         return 1
@@ -216,6 +226,30 @@ def offer_issue_comment(github: GitHubIssues, issue: Issue, agent: Agent, ask: A
         return None
     out(f"Commented: {url}")
     return url
+
+
+def offer_lesson(agent: Agent, store: Optional[LessonStore], ask: Ask, out=print,
+                 title: Optional[str] = None) -> Optional[str]:
+    """Show the drafted lesson; it is saved to long-term memory only if the human approves it."""
+    lesson = agent.lesson_candidate(title) if store is not None else None
+    if lesson is None:
+        return None
+    out("\n" + "=" * 78 + "\nLESSON LEARNED (draft, not saved yet)\n" + lesson.render())
+    while True:
+        answer = ask("[s]ave to memory / [e]dit then save / [d]iscard? ").strip().lower()
+        if answer in ("d", "discard", ""):
+            return None
+        if answer in ("e", "edit"):
+            lesson.lesson = ask("Lesson text: ").strip() or lesson.lesson
+            answer = "s"
+        if answer in ("s", "save"):
+            try:
+                store.add(lesson)
+            except MemoryRefused as exc:
+                out(f"Not saved: {exc}")
+                return None
+            out(f"Saved to memory ({store.path}, {len(store)} lesson(s)).")
+            return lesson.id
 
 
 if __name__ == "__main__":
